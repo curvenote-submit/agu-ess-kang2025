@@ -1217,6 +1217,72 @@ class DualMapController:
         )
         self.subbasin_dropdown.observe(self._on_subbasin_change, names="value")
 
+    def _calculate_zoom_for_bounds(self, bounds, padding=0.1):
+        """
+        Calculate appropriate zoom level to fit bounds in the map viewport.
+
+        Parameters
+        ----------
+        bounds : array-like
+            Bounding box as [minx, miny, maxx, maxy]
+        padding : float
+            Fraction of bounds to add as padding (default 0.1 = 10%)
+
+        Returns
+        -------
+        tuple
+            (center_lat, center_lon, zoom_level)
+        """
+        import math
+
+        # Add padding to bounds
+        lon_range = bounds[2] - bounds[0]
+        lat_range = bounds[3] - bounds[1]
+        padded_bounds = [
+            bounds[0] - lon_range * padding,
+            bounds[1] - lat_range * padding,
+            bounds[2] + lon_range * padding,
+            bounds[3] + lat_range * padding,
+        ]
+
+        # Calculate center
+        center_lat = (padded_bounds[1] + padded_bounds[3]) / 2
+        center_lon = (padded_bounds[0] + padded_bounds[2]) / 2
+
+        # Extract map dimensions from layout
+        # Parse width/height strings like "600px" to get pixel values
+        width_str = self.m1.layout.width or "600px"
+        height_str = self.m1.layout.height or "400px"
+        map_width_px = int(width_str.replace("px", ""))
+        map_height_px = int(height_str.replace("px", ""))
+
+        # Calculate zoom level based on bounds
+        # At zoom level z, the world is 256 * 2^z pixels wide
+        lon_range_padded = padded_bounds[2] - padded_bounds[0]
+
+        # Calculate zoom based on longitude (simpler, linear relationship)
+        # 360 degrees spans 256 * 2^zoom pixels at the equator
+        zoom_lon = math.log2(360 * map_width_px / (lon_range_padded * 256))
+
+        # Calculate zoom based on latitude (Mercator projection)
+        # Use the middle latitude for the calculation
+        def lat_to_mercator_y(lat):
+            """Convert latitude to Mercator y coordinate (0-1 range)."""
+            lat_rad = math.radians(lat)
+            return math.log(math.tan(lat_rad) + 1 / math.cos(lat_rad))
+
+        y_range = abs(lat_to_mercator_y(padded_bounds[3]) - lat_to_mercator_y(padded_bounds[1]))
+        # At zoom z, the world height in radians spans 256 * 2^z pixels
+        zoom_lat = math.log2(map_height_px / (y_range * 256 / (2 * math.pi)))
+
+        # Use the smaller zoom (shows more area) to ensure everything fits
+        zoom_level = math.floor(min(zoom_lon, zoom_lat))
+
+        # Clamp zoom level to reasonable range
+        zoom_level = max(5, min(17, zoom_level))
+
+        return (center_lat, center_lon, zoom_level)
+
     def _on_subbasin_change(self, change):
         """Handle subbasin selection change - zooms and highlights region."""
         display_name = change["new"]
@@ -1242,9 +1308,14 @@ class DualMapController:
                 print("No matching subbasin found!")
             return
 
-        # Zoom to subbasin bounds
+        # Calculate optimal center and zoom for bounds
         bounds = selected_subbasin.total_bounds
-        self.m1.fit_bounds([[bounds[1], bounds[0]], [bounds[3], bounds[2]]])
+        center_lat, center_lon, zoom_level = self._calculate_zoom_for_bounds(bounds)
+
+        # Set center and zoom directly (synced automatically via jslink)
+        # This avoids the jittery animation issues with fit_bounds (which did a 'fly in' effect by default)
+        self.m1.center = (center_lat, center_lon)
+        self.m1.zoom = zoom_level
 
         # Create highlight overlay
         self.current_highlight = GeoJSON(
